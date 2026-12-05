@@ -6,8 +6,9 @@
     <meta name="theme-color" content="#f5f7f3">
     <meta name="description" content="Book and manage your SecureBook appointments.">
     <title>SecureBook — Time well spent</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
-    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    <link rel="stylesheet" href="styles.css?v=assistant-loading-1">
+    <script src="config.js?v=assistant-chat-1"></script>
+    <script src="app.js?v=assistant-loading-1" defer></script>
   </head>
   <body>
     <div class="page-shell">
@@ -76,6 +77,19 @@
               </div>
             </div>
 
+            <section class="assistant-card hidden" id="assistant-card" aria-label="AI booking assistant">
+              <div class="assistant-heading">
+                <span class="assistant-spark" aria-hidden="true">✦</span>
+                <div>
+                  <strong>Ask the booking assistant</strong>
+                  <p>Share what you need. We’ll fill in the details together.</p>
+                </div>
+              </div>
+              <button class="assistant-launch-button" id="assistant-open" type="button">
+                <span>Start a conversation</span><span aria-hidden="true">↗</span>
+              </button>
+            </section>
+
             <form class="booking-form hidden" id="booking-form">
               <label class="field-label" for="service">What can we help with?</label>
               <div class="select-wrap">
@@ -95,6 +109,7 @@
                 <button class="button button-primary" type="submit">Find my time <span aria-hidden="true">↗</span></button>
               </div>
               <p class="feedback hidden" id="booking-feedback" role="status" aria-live="polite"></p>
+              <div class="booking-alternatives hidden" id="booking-alternatives" aria-live="polite"></div>
             </form>
 
             <form class="auth-form" id="auth-form">
@@ -129,6 +144,7 @@
               </div>
               <span class="appointment-count" id="appointment-count">0</span>
             </div>
+            <div class="reminders hidden" id="reminders" role="status" aria-live="polite"></div>
             <div class="appointments-list" id="appointments-list">
               <div class="empty-state" id="empty-state">
                 <div class="empty-illustration" aria-hidden="true">
@@ -146,10 +162,35 @@
         <footer class="footer">
           <a class="brand footer-brand" href="/"><span class="brand-mark small-mark" aria-hidden="true">S</span><span>secure<span class="brand-light">book</span></span></a>
           <span>Thoughtful care starts with a little time.</span>
-          <a href="/health" class="health-link"><span class="status-dot"></span> All systems well</a>
+          <a href="#" id="health-link" class="health-link"><span class="status-dot"></span> All systems well</a>
         </footer>
       </main>
     </div>
+    <dialog class="assistant-dialog" id="assistant-dialog" aria-labelledby="assistant-dialog-title">
+      <section class="assistant-dialog-shell">
+        <header class="assistant-dialog-header">
+          <span class="assistant-spark" aria-hidden="true">✦</span>
+          <div class="assistant-dialog-title">
+            <p class="section-kicker">SECUREBOOK ASSISTANT</p>
+            <h2 id="assistant-dialog-title">Let’s plan your visit</h2>
+          </div>
+          <button class="assistant-new-chat" id="assistant-new-chat" type="button">New chat</button>
+          <button class="assistant-close" id="assistant-close" type="button" aria-label="Close assistant">×</button>
+        </header>
+        <p class="assistant-promise">I’ll ask for anything missing, then show you a summary to confirm.</p>
+        <div class="assistant-chat" id="assistant-chat" role="log" aria-live="polite" aria-relevant="additions"></div>
+        <div class="assistant-quick-prompts" id="assistant-quick-prompts">
+          <button type="button" data-message="Book a consultation">Book a visit</button>
+          <button type="button" data-message="When is my next appointment?">Find an appointment</button>
+        </div>
+        <form class="assistant-compose" id="assistant-form">
+          <label class="sr-only" for="assistant-message">Message the booking assistant</label>
+          <input id="assistant-message" name="message" maxlength="1000" autocomplete="off" placeholder="Tell me what you need…" required>
+          <button class="button button-dark" id="assistant-submit" type="submit" aria-label="Send message">Send <span aria-hidden="true">↑</span></button>
+        </form>
+        <p class="assistant-dialog-footer"><span aria-hidden="true">◈</span> Your appointment is only booked after you confirm.</p>
+      </section>
+    </dialog>
     <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
   </body>
 </html>
