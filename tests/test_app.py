@@ -1,14 +1,42 @@
 import json
 import os
+import sqlite3
+import tempfile
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.error import HTTPError
 
 import pytest
+from werkzeug.security import generate_password_hash
 
-os.environ.setdefault("SECRET_KEY", "pytest-only-secret-key")
+_test_import_directory = tempfile.TemporaryDirectory()
+_test_import_database = os.path.join(_test_import_directory.name, "import.db")
+_original_secret_key = os.environ.get("SECRET_KEY")
+_original_database = os.environ.get("DATABASE")
+_original_encryption_key = os.environ.get("DATABASE_ENCRYPTION_KEY")
+os.environ["SECRET_KEY"] = "test-import-secret-key-with-at-least-32-characters"
+os.environ["DATABASE"] = _test_import_database
+os.environ["DATABASE_ENCRYPTION_KEY"] = "a" * 64
 
 from app.main import create_app
+from app.database import connect_database
+from app.reminder_worker import send_due_reminders
+
+if _original_secret_key is None:
+    os.environ.pop("SECRET_KEY", None)
+else:
+    os.environ["SECRET_KEY"] = _original_secret_key
+if _original_database is None:
+    os.environ.pop("DATABASE", None)
+else:
+    os.environ["DATABASE"] = _original_database
+if _original_encryption_key is None:
+    os.environ.pop("DATABASE_ENCRYPTION_KEY", None)
+else:
+    os.environ["DATABASE_ENCRYPTION_KEY"] = _original_encryption_key
+
+TEST_DATABASE_KEY = "b" * 64
 
 
 @pytest.fixture
@@ -18,6 +46,7 @@ def app(tmp_path):
             "TESTING": True,
             "SECRET_KEY": "test-secret-key",
             "DATABASE": str(tmp_path / "test.db"),
+            "DATABASE_ENCRYPTION_KEY": TEST_DATABASE_KEY,
             "SESSION_COOKIE_SECURE": False,
             "FRONTEND_ORIGIN": "http://127.0.0.1:5500",
         }
@@ -29,18 +58,32 @@ def client(app):
     return app.test_client()
 
 
-def register(client, username):
+def add_csrf_token(client):
+    response = client.get("/csrf")
+    client.environ_base["HTTP_X_CSRF_TOKEN"] = response.json["csrf_token"]
+
+
+def register(client, username, email=None):
+    add_csrf_token(client)
     return client.post(
         "/register",
-        json={"username": username, "password": "correct-horse-battery"},
+        json={
+            "username": username,
+            "password": "correct-horse-battery",
+            "email": email or f"{username}@example.com",
+        },
     )
 
 
 def login(client, username):
-    return client.post(
+    add_csrf_token(client)
+    response = client.post(
         "/login",
         json={"username": username, "password": "correct-horse-battery"},
     )
+    if response.status_code == 200:
+        client.environ_base["HTTP_X_CSRF_TOKEN"] = response.json["csrf_token"]
+    return response
 
 
 def test_register_login_and_booking_work(client):
@@ -51,6 +94,19 @@ def test_register_login_and_booking_work(client):
     )
     assert response.status_code == 201
     assert response.json["slot"] == "2026-12-03T10:00"
+
+
+def test_registration_stores_a_scrypt_hash_instead_of_the_password(app, client):
+    assert register(client, "alice").status_code == 201
+    with closing(
+        connect_database(app.config["DATABASE"], app.config["DATABASE_ENCRYPTION_KEY"])
+    ) as connection:
+        password_hash = connection.execute(
+            "SELECT password_hash FROM users WHERE username = ?", ("alice",)
+        ).fetchone()[0]
+
+    assert password_hash.startswith("scrypt:")
+    assert password_hash != "correct-horse-battery"
 
 
 def test_booking_same_slot_twice_returns_conflict(client):
@@ -87,14 +143,37 @@ def test_user_cannot_cancel_another_users_appointment(client):
 
 
 def test_registration_rejects_short_credentials_and_duplicates(client):
+    add_csrf_token(client)
+    assert client.post(
+        "/register",
+        json={"username": "no-email", "password": "correct-horse-battery"},
+    ).status_code == 400
     assert client.post(
         "/register", json={"username": "ab", "password": "long-enough"}
     ).status_code == 400
     assert client.post(
         "/register", json={"username": "alice", "password": "short"}
     ).status_code == 400
+    assert client.post(
+        "/register", json={"username": "alice", "password": "long-enough"}
+    ).status_code == 400
     assert register(client, "alice").status_code == 201
     assert register(client, "alice").status_code == 409
+    assert register(client, "bob", email="ALICE@example.com").status_code == 409
+    assert register(client, "charlie", email="not-an-email").status_code == 400
+
+
+def test_signup_and_login_require_csrf_tokens(client):
+    credentials = {
+        "username": "alice",
+        "password": "correct-horse-battery",
+        "email": "alice@example.com",
+    }
+
+    assert client.post("/register", json=credentials).status_code == 403
+    assert client.post(
+        "/login", json={"username": "alice", "password": credentials["password"]}
+    ).status_code == 403
 
 
 def test_admin_route_allows_admin_role(app, client):
@@ -103,10 +182,11 @@ def test_admin_route_allows_admin_role(app, client):
         from flask import current_app
 
         db = current_app.config["DATABASE"]
-    import sqlite3
-
-    with sqlite3.connect(db) as connection:
+    with closing(
+        connect_database(db, app.config["DATABASE_ENCRYPTION_KEY"])
+    ) as connection:
         connection.execute("UPDATE users SET role = 'admin' WHERE username = ?", ("admin",))
+        connection.commit()
     login(client, "admin")
     assert client.get("/admin/appointments").status_code == 200
 
@@ -124,7 +204,7 @@ def test_frontend_origin_can_make_credentialed_api_requests(client):
         headers={
             "Origin": "http://127.0.0.1:5500",
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "content-type",
+            "Access-Control-Request-Headers": "content-type, x-csrf-token",
         },
     )
 
@@ -133,10 +213,34 @@ def test_frontend_origin_can_make_credentialed_api_requests(client):
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
 
 
+def test_frontend_origin_can_update_email(client):
+    response = client.options(
+        "/me",
+        headers={
+            "Origin": "http://127.0.0.1:5500",
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "content-type, x-csrf-token",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "PUT" in response.headers["Access-Control-Allow-Methods"]
+    assert "X-CSRF-Token" in response.headers["Access-Control-Allow-Headers"]
+
+
 def test_cors_does_not_allow_unconfigured_origins(client):
     response = client.get("/health", headers={"Origin": "http://localhost:5500"})
 
     assert "Access-Control-Allow-Origin" not in response.headers
+
+
+def test_security_headers_are_set(client):
+    response = client.get("/health")
+
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
 
 
 def test_current_user_returns_authenticated_username(client):
@@ -145,9 +249,126 @@ def test_current_user_returns_authenticated_username(client):
     response = client.get("/me")
     assert response.status_code == 200
     assert response.json["username"] == "alice"
+    assert response.json["email"] == "alice@example.com"
+
+
+def test_authenticated_writes_require_a_csrf_token(client):
+    register(client, "alice")
+    login(client, "alice")
+    client.environ_base.pop("HTTP_X_CSRF_TOKEN", None)
+
+    response = client.post(
+        "/appointments",
+        json={"slot": "2027-01-03T10:00:00Z", "service": "Consultation"},
+    )
+
+    assert response.status_code == 403
+    assert response.json["error"] == "Invalid or missing CSRF token"
+
+
+def test_user_can_update_email_for_reminders(client):
+    register(client, "alice")
+    login(client, "alice")
+
+    response = client.put("/me", json={"email": " Alice.New@example.com "})
+
+    assert response.status_code == 200
+    assert response.json["email"] == "alice.new@example.com"
+    assert client.get("/me").json["email"] == "alice.new@example.com"
+
+
+def test_existing_user_database_can_be_upgraded_to_collect_email(tmp_path):
+    database = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(database)) as connection:
+        with connection:
+            connection.execute(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'customer'
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE appointments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    slot TEXT NOT NULL UNIQUE,
+                    service TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (
+                    "legacy",
+                    generate_password_hash(
+                        "correct-horse-battery", method="pbkdf2:sha256"
+                    ),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO appointments (user_id, slot, service) VALUES (1, ?, ?)",
+                ("2027-01-03T10:00:00Z", "Legacy visit"),
+            )
+
+    legacy_app = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test-secret-key",
+            "DATABASE": str(database),
+            "DATABASE_ENCRYPTION_KEY": TEST_DATABASE_KEY,
+            "SESSION_COOKIE_SECURE": False,
+        }
+    )
+    legacy_client = legacy_app.test_client()
+    assert login(legacy_client, "legacy").status_code == 200
+    assert legacy_client.get("/me").json["email"] is None
+    assert legacy_client.get("/appointments").json["appointments"][0]["service"] == "Legacy visit"
+    with closing(
+        connect_database(database, TEST_DATABASE_KEY)
+    ) as connection:
+        password_hash = connection.execute(
+            "SELECT password_hash FROM users WHERE username = ?", ("legacy",)
+        ).fetchone()[0]
+    assert password_hash.startswith("scrypt:")
+    assert legacy_client.put(
+        "/me", json={"email": "legacy@example.com"}
+    ).status_code == 200
+    with database.open("rb") as database_file:
+        assert database_file.read(16) != b"SQLite format 3\x00"
+
+
+def test_wrong_database_key_fails_without_modifying_database(tmp_path):
+    database = tmp_path / "encrypted.db"
+    create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test-secret-key",
+            "DATABASE": str(database),
+            "DATABASE_ENCRYPTION_KEY": TEST_DATABASE_KEY,
+        }
+    )
+    original_bytes = database.read_bytes()
+
+    with pytest.raises(RuntimeError, match="Could not unlock the encrypted database"):
+        create_app(
+            {
+                "TESTING": True,
+                "SECRET_KEY": "test-secret-key",
+                "DATABASE": str(database),
+                "DATABASE_ENCRYPTION_KEY": "c" * 64,
+            }
+        )
+
+    assert database.read_bytes() == original_bytes
 
 
 def test_login_is_rate_limited_after_ten_failed_attempts(client):
+    add_csrf_token(client)
     for _ in range(10):
         response = client.post(
             "/login", json={"username": "alice", "password": "wrong-password"}
@@ -165,6 +386,7 @@ def test_login_cookie_has_secure_attributes(tmp_path):
             "TESTING": True,
             "SECRET_KEY": "test-secret-key",
             "DATABASE": str(tmp_path / "secure.db"),
+            "DATABASE_ENCRYPTION_KEY": TEST_DATABASE_KEY,
             "SESSION_COOKIE_SECURE": True,
         }
     )
@@ -436,6 +658,71 @@ def test_reminders_include_only_owned_appointments_in_next_day(client):
     assert len(response.json["reminders"]) == 1
     assert response.json["reminders"][0]["service"] == "Follow-up"
     assert "Follow-up" in response.json["reminders"][0]["summary"]
+
+
+def test_email_reminder_worker_sends_due_reminder_once(app, client, monkeypatch):
+    register(client, "alice")
+    login(client, "alice")
+    slot = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    assert client.post(
+        "/appointments", json={"slot": slot, "service": "Follow-up"}
+    ).status_code == 201
+    app.config.update(
+        SMTP_HOST="smtp.example.com",
+        SMTP_PORT=587,
+        SMTP_FROM="reminders@example.com",
+        SMTP_USERNAME=None,
+        SMTP_PASSWORD=None,
+        SMTP_USE_TLS=True,
+    )
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def starttls(self):
+            pass
+
+        def send_message(self, message):
+            sent_messages.append(message)
+
+    monkeypatch.setattr("app.reminder_worker.smtplib.SMTP", FakeSMTP)
+
+    assert send_due_reminders(app) == 1
+    assert sent_messages[0]["To"] == "alice@example.com"
+    assert "15 minutes" in sent_messages[0]["Subject"]
+    assert send_due_reminders(app) == 0
+
+
+def test_booking_schedules_email_reminder_exactly_15_minutes_before(
+    app, client
+):
+    register(client, "alice")
+    login(client, "alice")
+    slot = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(
+        microsecond=0
+    )
+    booking = client.post(
+        "/appointments",
+        json={"slot": slot.isoformat(), "service": "Consultation"},
+    )
+
+    assert booking.status_code == 201
+    with closing(
+        connect_database(app.config["DATABASE"], app.config["DATABASE_ENCRYPTION_KEY"])
+    ) as connection:
+        reminder = connection.execute(
+            "SELECT due_at FROM appointment_reminders WHERE appointment_id = ?",
+            (booking.json["id"],),
+        ).fetchone()
+    assert reminder[0] == (slot - timedelta(minutes=15)).isoformat()
 
 
 def test_manual_booking_conflict_includes_nearby_suggestions(client):

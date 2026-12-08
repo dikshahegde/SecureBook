@@ -175,6 +175,12 @@ h3 { margin-bottom: 0; font-family: Manrope, sans-serif; font-size: 18px; letter
 .signed-in-card .section-kicker { margin-bottom: 5px; font-size: 11px; }
 .signed-in-card strong { font-size: 15px; }
 .signed-in-check { display: grid; width: 24px; height: 24px; place-items: center; margin-left: auto; border-radius: 50%; color: #fff; background: #83a084; font-size: 13px; }
+.email-settings { margin-top: 15px; padding: 15px; border: 1px solid #e9eee7; border-radius: 10px; background: #f8faf7; }
+.email-settings strong { display: block; margin-bottom: 5px; font-size: 15px; }
+.email-settings p:not(.feedback) { margin-bottom: 0; color: #707c72; font-size: 14px; line-height: 1.5; }
+.email-settings .field-label { margin-top: 12px; }
+.email-settings .button { margin-top: 10px; }
+.email-settings .feedback { font-size: 14px; }
 
 .appointments-heading { min-height: 72px; margin-bottom: 14px; }
 .appointment-count { min-width: 36px; height: 36px; display: grid; place-items: center; border-radius: 9px; color: #526d58; background: #eef3ec; font-size: 15px; font-weight: 700; }
@@ -197,6 +203,15 @@ h3 { margin-bottom: 0; font-family: Manrope, sans-serif; font-size: 18px; letter
 .appointment-info { min-width: 0; flex: 1; }
 .appointment-info strong { display: block; overflow: hidden; margin-bottom: 5px; font-size: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .appointment-info span { color: #68766b; font-size: 15px; }
+.appointment-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; }
+.calendar-menu { position: relative; }
+.calendar-menu summary { padding: 9px 10px; border: 1px solid #e3e8e1; border-radius: 7px; color: var(--green-dark); background: #fff; cursor: pointer; font-size: 13px; font-weight: 600; list-style: none; white-space: nowrap; }
+.calendar-menu summary::-webkit-details-marker { display: none; }
+.calendar-menu summary::after { content: "⌄"; padding-left: 6px; color: var(--green); }
+.calendar-menu[open] summary { border-color: #bdcdbb; background: #f8faf7; }
+.calendar-menu-options { position: absolute; top: calc(100% + 5px); right: 0; z-index: 3; min-width: 150px; display: grid; gap: 2px; padding: 5px; border: 1px solid #e3e8e1; border-radius: 8px; background: #fff; box-shadow: 0 8px 20px rgba(27, 47, 36, .12); }
+.calendar-menu-options a, .calendar-menu-options button { padding: 8px 9px; border: 0; border-radius: 5px; color: var(--green-dark); background: transparent; cursor: pointer; font-size: 13px; text-align: left; white-space: nowrap; }
+.calendar-menu-options a:hover, .calendar-menu-options button:hover { background: #f1f5ef; }
 .cancel-button { flex: 0 0 auto; padding: 10px 13px; border: 1px solid #e8ebe5; border-radius: 7px; color: #8d6963; background: #fff; cursor: pointer; font-size: 15px; font-weight: 600; }
 .cancel-button:hover { border-color: #dec7c2; background: #fff9f7; }
 .privacy-note { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 13px; border-top: 1px solid #eff1ed; color: #68766b; font-size: 15px; }
@@ -257,6 +272,9 @@ h3 { margin-bottom: 0; font-family: Manrope, sans-serif; font-size: 18px; letter
   .appointment-info strong { font-size: 15px; }
   .appointment-info span { font-size: 14px; }
   .cancel-button { padding: 9px 10px; font-size: 14px; }
+  .appointment-actions { gap: 5px; }
+  .calendar-menu summary { padding: 9px 7px; font-size: 12px; }
+  .calendar-menu summary::after { padding-left: 3px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }

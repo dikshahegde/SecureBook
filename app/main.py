@@ -1,10 +1,13 @@
 import os
 import json
-import sqlite3
+import hmac
+import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -13,13 +16,30 @@ from flask import Flask, g, jsonify, request, session
 from dotenv import load_dotenv
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import sqlcipher3.dbapi2 as sqlite3
+from app.database import connect_database, prepare_database
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PASSWORD_HASH_PREFIX = "scrypt:32768:8:1$"
+DUMMY_PASSWORD_HASH = generate_password_hash(
+    secrets.token_urlsafe(32), method="scrypt", salt_length=16
+)
+
+
+def normalize_email(value):
+    if not isinstance(value, str):
+        return None
+    email = value.strip().lower()
+    return email if EMAIL_PATTERN.fullmatch(email) else None
 
 
 def create_app(test_config=None):
     app = Flask(__name__)
     app.config.from_mapping(
         SECRET_KEY=os.environ.get("SECRET_KEY"),
+        DATABASE_ENCRYPTION_KEY=os.environ.get("DATABASE_ENCRYPTION_KEY"),
         DATABASE=os.environ.get(
             "DATABASE", str(Path(app.root_path).parent / "securebook.db")
         ),
@@ -37,43 +57,38 @@ def create_app(test_config=None):
             "https://generativelanguage.googleapis.com/v1beta/models",
         ),
         AI_MODEL=os.environ.get("AI_MODEL", "gemini-4-hydrogen"),
+        SMTP_HOST=os.environ.get("SMTP_HOST"),
+        SMTP_PORT=int(os.environ.get("SMTP_PORT", "587")),
+        SMTP_USERNAME=os.environ.get("SMTP_USERNAME"),
+        SMTP_PASSWORD=os.environ.get("SMTP_PASSWORD"),
+        SMTP_FROM=os.environ.get("SMTP_FROM", os.environ.get("SMTP_USERNAME")),
+        SMTP_USE_TLS=os.environ.get("SMTP_USE_TLS", "true").lower()
+        in {"1", "true", "yes", "on"},
     )
     if test_config:
         app.config.update(test_config)
     if not app.config.get("SECRET_KEY"):
         raise RuntimeError("Set the SECRET_KEY environment variable before starting the app.")
-
-    @app.after_request
-    def add_frontend_cors_headers(response):
-        origin = request.headers.get("Origin")
-        if origin == app.config["FRONTEND_ORIGIN"]:
-            response.headers["Access-Control-Allow-Origin"] = origin
-            response.headers["Access-Control-Allow-Credentials"] = "true"
-            response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-            response.headers["Access-Control-Allow-Methods"] = (
-                "GET, POST, DELETE, OPTIONS"
-            )
-            response.vary.add("Origin")
-        return response
-
-    def get_db():
-        if "db" not in g:
-            g.db = sqlite3.connect(app.config["DATABASE"])
-            g.db.row_factory = sqlite3.Row
-            g.db.execute("PRAGMA foreign_keys = ON")
-        return g.db
+    if not app.config.get("TESTING") and len(app.config["SECRET_KEY"]) < 32:
+        raise RuntimeError(
+            "SECRET_KEY must contain at least 32 characters outside tests."
+        )
 
     def init_db():
         database = Path(app.config["DATABASE"])
         database.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(database) as db:
-            db.execute("PRAGMA foreign_keys = ON")
+        prepare_database(database, app.config.get("DATABASE_ENCRYPTION_KEY"))
+        with closing(
+            connect_database(database, app.config["DATABASE_ENCRYPTION_KEY"])
+        ) as db:
+            db.row_factory = sqlite3.Row
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
+                    email TEXT,
                     role TEXT NOT NULL DEFAULT 'customer'
                         CHECK (role IN ('customer', 'admin'))
                 );
@@ -83,6 +98,12 @@ def create_app(test_config=None):
                     slot TEXT NOT NULL UNIQUE,
                     service TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS appointment_reminders (
+                    appointment_id INTEGER PRIMARY KEY
+                        REFERENCES appointments(id) ON DELETE CASCADE,
+                    due_at TEXT NOT NULL,
+                    sent_at TEXT
+                );
                 CREATE TABLE IF NOT EXISTS login_attempts (
                     ip_address TEXT PRIMARY KEY,
                     attempts INTEGER NOT NULL,
@@ -90,12 +111,88 @@ def create_app(test_config=None):
                 );
                 """
             )
+            user_columns = {
+                column["name"]
+                for column in db.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "email" not in user_columns:
+                db.execute("ALTER TABLE users ADD COLUMN email TEXT")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)"
+            )
+            now = datetime.now(timezone.utc)
+            existing_appointments = db.execute(
+                """
+                SELECT appointments.id, appointments.slot
+                FROM appointments
+                LEFT JOIN appointment_reminders
+                    ON appointment_reminders.appointment_id = appointments.id
+                WHERE appointment_reminders.appointment_id IS NULL
+                """
+            ).fetchall()
+            for appointment in existing_appointments:
+                slot = parse_slot(appointment["slot"])
+                if slot is not None and slot > now:
+                    due_at = max(slot - timedelta(minutes=15), now)
+                    db.execute(
+                        """
+                        INSERT OR IGNORE INTO appointment_reminders
+                            (appointment_id, due_at)
+                        VALUES (?, ?)
+                        """,
+                        (appointment["id"], due_at.isoformat()),
+                    )
+            db.commit()
+
+    @app.after_request
+    def add_frontend_cors_headers(response):
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Referrer-Policy", "strict-origin-when-cross-origin"
+        )
+        origin = request.headers.get("Origin")
+        if origin == app.config["FRONTEND_ORIGIN"]:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Headers"] = (
+                "Content-Type, X-CSRF-Token"
+            )
+            response.headers["Access-Control-Allow-Methods"] = (
+                "GET, POST, PUT, DELETE, OPTIONS"
+            )
+            response.vary.add("Origin")
+        return response
+
+    def get_db():
+        if "db" not in g:
+            g.db = connect_database(
+                app.config["DATABASE"], app.config["DATABASE_ENCRYPTION_KEY"]
+            )
+            g.db.row_factory = sqlite3.Row
+        return g.db
 
     @app.teardown_appcontext
     def close_db(_error=None):
         db = g.pop("db", None)
         if db is not None:
             db.close()
+
+    @app.before_request
+    def require_csrf_token():
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return None
+        if (
+            request.endpoint not in {"login", "register"}
+            and session.get("user_id") is None
+        ):
+            return None
+        expected = session.get("csrf_token", "")
+        supplied = request.headers.get("X-CSRF-Token", "")
+        if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+            return jsonify(error="Invalid or missing CSRF token"), 403
+        return None
 
     def login_required(view):
         @wraps(view)
@@ -104,7 +201,7 @@ def create_app(test_config=None):
             if user_id is None:
                 return jsonify(error="Authentication required"), 401
             user = get_db().execute(
-                "SELECT id, username, role FROM users WHERE id = ?", (user_id,)
+                "SELECT id, username, email, role FROM users WHERE id = ?", (user_id,)
             ).fetchone()
             if user is None:
                 session.clear()
@@ -239,21 +336,29 @@ def create_app(test_config=None):
             return jsonify(error="A JSON object is required"), 400
         username = data.get("username")
         password = data.get("password")
+        email = data.get("email")
         if not isinstance(username, str) or len(username.strip()) < 3:
             return jsonify(error="Username must be at least 3 characters"), 400
-        if not isinstance(password, str) or len(password) < 8:
-            return jsonify(error="Password must be at least 8 characters"), 400
+        if not isinstance(password, str) or not 12 <= len(password) <= 128:
+            return jsonify(error="Password must be between 12 and 128 characters"), 400
+        email = normalize_email(email)
+        if email is None:
+            return jsonify(error="Enter a valid email address"), 400
 
         try:
             cursor = get_db().execute(
-                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                (username.strip(), generate_password_hash(password)),
+                "INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)",
+                (
+                    username.strip(),
+                    generate_password_hash(password, method="scrypt", salt_length=16),
+                    email,
+                ),
             )
             get_db().commit()
         except sqlite3.IntegrityError:
             get_db().rollback()
-            return jsonify(error="Username is already registered"), 409
-        return jsonify(id=cursor.lastrowid, username=username.strip()), 201
+            return jsonify(error="Username or email is already registered"), 409
+        return jsonify(id=cursor.lastrowid, username=username.strip(), email=email), 201
 
     @app.post("/login")
     def login():
@@ -264,6 +369,8 @@ def create_app(test_config=None):
         password = data.get("password")
         if not isinstance(username, str) or not isinstance(password, str):
             return jsonify(error="Username and password are required"), 400
+        if len(password) > 128:
+            return jsonify(error="Password must be 128 characters or fewer"), 400
 
         now = int(time.time())
         window_seconds = 15 * 60
@@ -282,9 +389,12 @@ def create_app(test_config=None):
             return jsonify(error="Too many login attempts; try again later"), 429
 
         user = get_db().execute(
-            "SELECT id, password_hash FROM users WHERE username = ?", (username.strip(),)
+            "SELECT id, password_hash, email FROM users WHERE username = ?",
+            (username.strip(),),
         ).fetchone()
-        if user is None or not check_password_hash(user["password_hash"], password):
+        stored_hash = user["password_hash"] if user is not None else DUMMY_PASSWORD_HASH
+        password_matches = check_password_hash(stored_hash, password)
+        if user is None or not password_matches:
             if attempt is None:
                 db.execute(
                     "INSERT INTO login_attempts (ip_address, attempts, window_started_at) "
@@ -299,10 +409,31 @@ def create_app(test_config=None):
             db.commit()
             return jsonify(error="Invalid username or password"), 401
         db.execute("DELETE FROM login_attempts WHERE ip_address = ?", (ip_address,))
+        if not user["password_hash"].startswith(PASSWORD_HASH_PREFIX):
+            db.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (
+                    generate_password_hash(
+                        password, method="scrypt", salt_length=16
+                    ),
+                    user["id"],
+                ),
+            )
         db.commit()
         session.clear()
         session["user_id"] = user["id"]
-        return jsonify(message="Logged in", username=username.strip()), 200
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        return jsonify(
+            message="Logged in",
+            username=username.strip(),
+            email=user["email"],
+            csrf_token=session["csrf_token"],
+        ), 200
+
+    @app.get("/csrf")
+    def csrf_token():
+        session.setdefault("csrf_token", secrets.token_urlsafe(32))
+        return jsonify(csrf_token=session["csrf_token"]), 200
 
     @app.post("/logout")
     def logout():
@@ -312,7 +443,30 @@ def create_app(test_config=None):
     @app.get("/me")
     @login_required
     def current_user():
-        return jsonify(username=g.user["username"], role=g.user["role"]), 200
+        return jsonify(
+            username=g.user["username"],
+            role=g.user["role"],
+            email=g.user["email"],
+        ), 200
+
+    @app.put("/me")
+    @login_required
+    def update_current_user():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error="A JSON object is required"), 400
+        email = normalize_email(data.get("email"))
+        if email is None:
+            return jsonify(error="Enter a valid email address"), 400
+        try:
+            get_db().execute(
+                "UPDATE users SET email = ? WHERE id = ?", (email, g.user["id"])
+            )
+            get_db().commit()
+        except sqlite3.IntegrityError:
+            get_db().rollback()
+            return jsonify(error="That email address is already in use"), 409
+        return jsonify(email=email), 200
 
     @app.post("/assistant")
     @login_required
@@ -535,6 +689,18 @@ def create_app(test_config=None):
                 "INSERT INTO appointments (user_id, slot, service) VALUES (?, ?, ?)",
                 (g.user["id"], slot, service.strip()),
             )
+            parsed_slot = parse_slot(slot)
+            if parsed_slot is not None and parsed_slot > datetime.now(timezone.utc):
+                due_at = max(
+                    parsed_slot - timedelta(minutes=15), datetime.now(timezone.utc)
+                )
+                get_db().execute(
+                    """
+                    INSERT INTO appointment_reminders (appointment_id, due_at)
+                    VALUES (?, ?)
+                    """,
+                    (cursor.lastrowid, due_at.isoformat()),
+                )
             get_db().commit()
         except sqlite3.IntegrityError:
             get_db().rollback()

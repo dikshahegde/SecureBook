@@ -6,9 +6,9 @@
     <meta name="theme-color" content="#f5f7f3">
     <meta name="description" content="Book and manage your SecureBook appointments.">
     <title>SecureBook — Time well spent</title>
-    <link rel="stylesheet" href="styles.css?v=assistant-loading-1">
+    <link rel="stylesheet" href="styles.css?v=calendar-reminders-1">
     <script src="config.js?v=assistant-chat-1"></script>
-    <script src="app.js?v=assistant-loading-1" defer></script>
+    <script src="app.js?v=calendar-reminders-1" defer></script>
   </head>
   <body>
     <div class="page-shell">
@@ -106,7 +106,7 @@
               <input id="slot" name="slot" type="datetime-local" required>
               <div class="form-footer">
                 <p class="form-hint"><span class="tiny-lock" aria-hidden="true">●</span> Your details stay private.</p>
-                <button class="button button-primary" type="submit">Find my time <span aria-hidden="true">↗</span></button>
+                <button class="button button-primary" type="submit">Book appointment <span aria-hidden="true">↗</span></button>
               </div>
               <p class="feedback hidden" id="booking-feedback" role="status" aria-live="polite"></p>
               <div class="booking-alternatives hidden" id="booking-alternatives" aria-live="polite"></div>
@@ -122,8 +122,12 @@
               </div>
               <label class="field-label" for="username">Username</label>
               <input id="username" name="username" type="text" minlength="3" maxlength="80" autocomplete="username" placeholder="Your username" required>
+              <div id="signup-email-field" class="hidden">
+                <label class="field-label" for="signup-email">Email address</label>
+                <input id="signup-email" name="email" type="email" maxlength="254" autocomplete="email" placeholder="you@example.com">
+              </div>
               <label class="field-label" for="password">Password</label>
-              <input id="password" name="password" type="password" minlength="8" autocomplete="current-password" placeholder="At least 8 characters" required>
+              <input id="password" name="password" type="password" minlength="12" maxlength="128" autocomplete="current-password" placeholder="12 to 128 characters" required>
               <button class="button button-dark auth-submit" id="auth-submit" type="submit">Sign in <span aria-hidden="true">→</span></button>
               <p class="feedback hidden" id="auth-feedback" role="status" aria-live="polite"></p>
             </form>
@@ -133,6 +137,16 @@
               <div><p class="section-kicker">SIGNED IN AS</p><strong id="signed-in-name"></strong></div>
               <span class="signed-in-check" aria-label="Signed in">✓</span>
             </div>
+            <form class="email-settings hidden" id="email-settings-form">
+              <div>
+                <strong>Email reminders</strong>
+                <p>We’ll email you 15 minutes before each appointment.</p>
+              </div>
+              <label class="field-label" for="account-email">Email address</label>
+              <input id="account-email" name="email" type="email" maxlength="254" autocomplete="email" placeholder="you@example.com" required>
+              <button class="button button-quiet" id="email-settings-submit" type="submit">Save email</button>
+              <p class="feedback hidden" id="email-feedback" role="status" aria-live="polite"></p>
+            </form>
           </article>
 
           <article class="panel appointments-panel" id="appointments">

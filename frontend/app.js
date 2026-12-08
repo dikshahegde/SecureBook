@@ -8,6 +8,8 @@
   const authTitle = document.querySelector("#auth-title");
   const authSubmit = document.querySelector("#auth-submit");
   const authFeedback = document.querySelector("#auth-feedback");
+  const signupEmailField = document.querySelector("#signup-email-field");
+  const signupEmailInput = document.querySelector("#signup-email");
   const bookingForm = document.querySelector("#booking-form");
   const bookingFeedback = document.querySelector("#booking-feedback");
   const bookingAlternatives = document.querySelector("#booking-alternatives");
@@ -25,6 +27,10 @@
   const authPrompt = document.querySelector("#auth-prompt");
   const signedInCard = document.querySelector("#signed-in-card");
   const signedInName = document.querySelector("#signed-in-name");
+  const emailSettingsForm = document.querySelector("#email-settings-form");
+  const accountEmailInput = document.querySelector("#account-email");
+  const emailSettingsSubmit = document.querySelector("#email-settings-submit");
+  const emailFeedback = document.querySelector("#email-feedback");
   const userAvatar = document.querySelector("#user-avatar");
   const appointmentsList = document.querySelector("#appointments-list");
   const emptyState = document.querySelector("#empty-state");
@@ -39,6 +45,7 @@
 
   let registering = false;
   let username = "";
+  let csrfToken = "";
   let toastTimer;
   let assistantConversation = [];
   let pendingAssistantBooking = null;
@@ -64,11 +71,17 @@
   }
 
   async function api(url, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
+    const csrfHeaders =
+      ["POST", "PUT", "PATCH", "DELETE"].includes(method)
+        ? { "X-CSRF-Token": csrfToken }
+        : {};
     const response = await fetch(`${apiBaseUrl}${url}`, {
       credentials: "include",
       ...options,
       headers: {
         ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...csrfHeaders,
         ...options.headers,
       },
     });
@@ -82,8 +95,20 @@
     return data;
   }
 
+  const csrfReady = api("/csrf")
+    .then((data) => {
+      csrfToken = data.csrf_token;
+      return true;
+    })
+    .catch((error) => {
+      notify(`Could not establish a secure session: ${error.message}`, true);
+      return false;
+    });
+
   function setAuthMode(createAccount) {
     registering = createAccount;
+    signupEmailField.classList.toggle("hidden", !createAccount);
+    signupEmailInput.required = createAccount;
     authTitle.textContent = createAccount ? "Create your account" : "Sign in to continue";
     authSubmit.innerHTML = `${createAccount ? "Create account" : "Sign in"} <span aria-hidden="true">→</span>`;
     authToggle.textContent = createAccount ? "I have an account" : "Create account";
@@ -105,6 +130,94 @@
         minute: "2-digit",
       }).format(date),
     };
+  }
+
+  function calendarTimestamp(date) {
+    return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  }
+
+  function escapeCalendarText(value) {
+    return String(value)
+      .replace(/\\/g, "\\\\")
+      .replace(/\r?\n/g, "\\n")
+      .replace(/,/g, "\\,")
+      .replace(/;/g, "\\;");
+  }
+
+  function downloadCalendarFile(appointment, startsAt, endsAt) {
+    const contents = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//SecureBook//Appointments//EN",
+      "BEGIN:VEVENT",
+      `UID:${appointment.id}@securebook`,
+      `DTSTAMP:${calendarTimestamp(new Date())}`,
+      `DTSTART:${calendarTimestamp(startsAt)}`,
+      `DTEND:${calendarTimestamp(endsAt)}`,
+      `SUMMARY:${escapeCalendarText(appointment.service)}`,
+      "DESCRIPTION:Booked with SecureBook",
+      "END:VEVENT",
+      "END:VCALENDAR",
+      "",
+    ].join("\r\n");
+    const file = new Blob([contents], { type: "text/calendar;charset=utf-8" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = `securebook-appointment-${appointment.id}.ics`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  }
+
+  function createCalendarMenu(appointment) {
+    const startsAt = new Date(appointment.slot);
+    if (Number.isNaN(startsAt.getTime())) return null;
+    const endsAt = new Date(startsAt.getTime() + 30 * 60 * 1000);
+    const title = `${appointment.service} appointment`;
+    const description = "Booked with SecureBook";
+    const googleUrl = new URL("https://calendar.google.com/calendar/render");
+    googleUrl.search = new URLSearchParams({
+      action: "TEMPLATE",
+      text: title,
+      dates: `${calendarTimestamp(startsAt)}/${calendarTimestamp(endsAt)}`,
+      details: description,
+    });
+    const outlookUrl = new URL("https://outlook.live.com/calendar/0/deeplink/compose");
+    outlookUrl.search = new URLSearchParams({
+      subject: title,
+      startdt: startsAt.toISOString(),
+      enddt: endsAt.toISOString(),
+      body: description,
+    });
+
+    const menu = document.createElement("details");
+    menu.className = "calendar-menu";
+    const summary = document.createElement("summary");
+    summary.textContent = "Add to calendar";
+    const links = document.createElement("div");
+    links.className = "calendar-menu-options";
+    [
+      { label: "Google Calendar", href: googleUrl.href },
+      { label: "Outlook", href: outlookUrl.href },
+    ].forEach(({ label, href }) => {
+      const link = document.createElement("a");
+      link.textContent = label;
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      links.append(link);
+    });
+    const download = document.createElement("button");
+    download.type = "button";
+    download.textContent = "Download .ics";
+    download.addEventListener("click", () => {
+      downloadCalendarFile(appointment, startsAt, endsAt);
+      menu.open = false;
+    });
+    links.append(download);
+    menu.append(summary, links);
+    return menu;
   }
 
   function renderAppointments(appointments) {
@@ -143,7 +256,12 @@
       cancel.setAttribute("aria-label", `Cancel ${appointment.service} appointment`);
       cancel.addEventListener("click", () => cancelAppointment(appointment.id, cancel));
 
-      item.append(dateTile, info, cancel);
+      const actions = document.createElement("div");
+      actions.className = "appointment-actions";
+      const calendarMenu = createCalendarMenu(appointment);
+      if (calendarMenu) actions.append(calendarMenu);
+      actions.append(cancel);
+      item.append(dateTile, info, actions);
       appointmentsList.append(item);
     });
   }
@@ -336,7 +454,7 @@
     renderAppointments(data.appointments);
   }
 
-  function setSignedIn(name) {
+  function setSignedIn(name, email) {
     username = name;
     authForm.classList.add("hidden");
     authPrompt.classList.add("hidden");
@@ -345,6 +463,8 @@
     signedInCard.classList.remove("hidden");
     logoutButton.classList.remove("hidden");
     signedInName.textContent = username;
+    accountEmailInput.value = email || "";
+    emailSettingsForm.classList.remove("hidden");
     userAvatar.textContent = username.trim().charAt(0).toUpperCase() || "S";
     emptyTitle.textContent = "A little room for something good.";
     emptyDescription.textContent = "Your next appointment will show up here.";
@@ -360,6 +480,9 @@
     assistantCard.classList.add("hidden");
     bookingForm.classList.add("hidden");
     signedInCard.classList.add("hidden");
+    emailSettingsForm.classList.add("hidden");
+    emailSettingsForm.reset();
+    clearFeedback(emailFeedback);
     logoutButton.classList.add("hidden");
     emptyTitle.textContent = "A little room for something good.";
     emptyDescription.textContent = "Sign in to see your upcoming appointments here.";
@@ -390,6 +513,24 @@
   }
 
   authToggle.addEventListener("click", () => setAuthMode(!registering));
+
+  emailSettingsForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    clearFeedback(emailFeedback);
+    emailSettingsSubmit.disabled = true;
+    try {
+      const data = await api("/me", {
+        method: "PUT",
+        body: JSON.stringify({ email: accountEmailInput.value.trim() }),
+      });
+      accountEmailInput.value = data.email;
+      showFeedback(emailFeedback, "Email saved. Reminders will be sent 15 minutes before appointments.", true);
+    } catch (error) {
+      showFeedback(emailFeedback, error.message);
+    } finally {
+      emailSettingsSubmit.disabled = false;
+    }
+  });
 
   assistantOpen.addEventListener("click", () => {
     if (!assistantDialog.open) {
@@ -461,19 +602,25 @@
   authForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     clearFeedback(authFeedback);
+    if (!(await csrfReady)) {
+      showFeedback(authFeedback, "Refresh the page and try signing in again.");
+      return;
+    }
     const formData = new FormData(authForm);
     const credentials = {
       username: String(formData.get("username")).trim(),
       password: String(formData.get("password")),
     };
+    if (registering) credentials.email = signupEmailInput.value.trim();
     authSubmit.disabled = true;
     try {
       if (registering) {
         await api("/register", { method: "POST", body: JSON.stringify(credentials) });
       }
       const data = await api("/login", { method: "POST", body: JSON.stringify(credentials) });
+      csrfToken = data.csrf_token;
       authForm.reset();
-      setSignedIn(data.username);
+      setSignedIn(data.username, data.email);
       notify(registering ? "Your account is ready. Welcome to SecureBook!" : "Welcome back.");
       setAuthMode(false);
     } catch (error) {
@@ -540,6 +687,7 @@
     logoutButton.disabled = true;
     try {
       await api("/logout", { method: "POST" });
+      csrfToken = "";
       setSignedOut();
       notify("You have been signed out.");
     } catch (error) {
